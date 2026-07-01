@@ -26,6 +26,20 @@ phone). An agent with `gcloud` + SSH can do steps 1–3, 5, 6 and 8; you do step
 - A **dedicated** WhatsApp number on a phone you can scan a QR with — never a
   personal number.
 
+<Warning>
+**Warm up the number before you rely on it.** A brand-new WhatsApp number linked
+as a bot and immediately sending automated messages is very likely to be
+throttled or soft-blocked by WhatsApp: the linked device gets kicked with a
+`conflict / device_removed` (stream error `401`), and outbound sends sit at
+`status: PENDING` and never deliver — even though the connector, bridge, and
+your backend all report success. This is an **account-level** limit, not a
+connector bug. Before going live, use the number like a human for **2–3 weeks**
+(real chats on the primary phone, receive and send normally), then ramp bot
+volume gradually (keep well under ~8 msg/min, ~200/hour, ~1500/day). An
+already-established number with real usage history is far more stable. See
+[the anti-ban notes](#notes).
+</Warning>
+
 ## Set your variables
 
 Every command below reads these. Edit and paste once.
@@ -57,29 +71,28 @@ echo "Static IP: $STATIC_IP"
 </Step>
 
 <Step title="Open the firewall (VPC ingress)">
-GCP blocks ingress by default. Allow SSH, HTTP (ACME + redirect), HTTPS (the
-send API), and the temporary QR port — scoped to the `whatsapp-connector` tag.
-The rule is **shared** by every VM with that tag, so create it if absent, else
-update the ports **in place** (never delete/recreate — that would drop access
-for any other connector VM sharing the tag):
+GCP blocks ingress by default. The connector needs **HTTP (80)** for ACME +
+cert renewal and **HTTPS (443)** for the send API (SSH `22` is included for
+portability; most default networks already allow it via `default-allow-ssh`).
+Create a **dedicated, additive** rule scoped to the `whatsapp-connector` tag —
+additive so it never disturbs an existing rule on any other VM that shares the
+tag:
 
 ```bash
-if gcloud compute firewall-rules describe allow-connector-ports >/dev/null 2>&1; then
-  gcloud compute firewall-rules update allow-connector-ports \
-    --rules=tcp:22,tcp:80,tcp:443,tcp:3000
-else
-  gcloud compute firewall-rules create allow-connector-ports \
-    --direction=INGRESS --action=ALLOW \
-    --rules=tcp:22,tcp:80,tcp:443,tcp:3000 \
-    --target-tags=whatsapp-connector \
-    --description="WhatsApp connector: SSH, ACME, TLS send API, temporary QR"
-fi
+gcloud compute firewall-rules create allow-whatsapp-connector-web \
+  --network=default --direction=INGRESS --action=ALLOW \
+  --rules=tcp:22,tcp:80,tcp:443 \
+  --source-ranges=0.0.0.0/0 \
+  --target-tags=whatsapp-connector \
+  --description="WhatsApp connector: SSH, ACME (80), TLS send API (443)"
 ```
 
-<Note>Evolution's own API (`8080`) is deliberately **not** here — it's bound to
-loopback on the VM and never internet-reachable. If a shared rule already exists
-with a stale port set (e.g. an old `8080`), the `update` above overwrites it with
-the correct ports without disturbing other tagged VMs.</Note>
+<Note>Evolution's own API (`8080`) and the QR page (`3000`) are deliberately
+**not** opened: Evolution is bound to loopback and never internet-reachable, and
+the cloud flow pairs over HTTPS (`--skip-qr` in step 5), so `3000` is never
+needed. **Do not** mutate a pre-existing shared rule to add ports — if another
+tagged VM relies on it (e.g. an old `8080`), an in-place `update` would drop
+that port for it. A separate additive rule is safe.</Note>
 </Step>
 
 <Step title="Create the VM">
@@ -90,7 +103,7 @@ pinned to the static IP.
 gcloud compute instances create "$VM_NAME" \
   --zone="$GCP_ZONE" \
   --machine-type=e2-small \
-  --image-family=ubuntu-2404-lts --image-project=ubuntu-os-cloud \
+  --image-family=ubuntu-2404-lts-amd64 --image-project=ubuntu-os-cloud \
   --tags=whatsapp-connector \
   --address="$STATIC_IP" \
   --boot-disk-size=20GB
@@ -191,7 +204,21 @@ curl -sS -o /dev/null -w '%{http_code}\n' -X POST "https://$CONNECTOR_DOMAIN/v1/
 
 Then message the bot from a number that maps to a patient in your backend and
 confirm a reply. **Tip:** tail the bridge on the first real message to confirm
-the Evolution payload shape — `docker compose logs -f bridge`.
+the Evolution payload shape — `cd /opt/whatsapp-connector && docker compose logs -f bridge`.
+
+<Warning>
+**If inbound works but the bot's replies never arrive on the phone**, it is
+almost always the WhatsApp **number**, not the connector. Symptom: your backend
+stores the inbound message and the assistant reply (marked `sent`), a direct
+`POST /message/sendText/bot` returns `status: PENDING` that never advances, and
+Evolution logs show `conflict / device_removed` and repeated
+`error in handling message` on encrypted `pkmsg` peer messages. That is WhatsApp
+throttling/removing a fresh, un-warmed linked device — see the
+[warm-up warning](#prerequisites). Re-pairing won't fix it until the number is
+warmed up (or use an established number). Confirm the software path is fine by
+checking your backend DB: if the inbound rows and `sent` assistant rows are
+there, everything up to WhatsApp's delivery is working.
+</Warning>
 </Step>
 
 </Steps>
@@ -216,5 +243,14 @@ gcloud compute addresses delete "${VM_NAME}-ip" --region "$GCP_REGION" --quiet
   not by nginx. This is a machine-to-machine API with no human landing page, so
   always use `https://…`. If a `curl` to the bare `http://` URL hangs or 404s,
   that's expected — switch to `https://`.
-- **Baileys is unofficial** (Meta ToS). Use a dedicated number and keep it online
-  at least every ~14 days.
+- **Baileys is unofficial** (Meta ToS). Use a dedicated number and keep the
+  primary phone connecting to WhatsApp at least every ~14 days (otherwise all
+  linked devices are logged out). The phone can be locked/asleep between
+  those check-ins — it does **not** need to stay online continuously.
+- **Anti-ban / number warm-up (the #1 real-world gotcha).** WhatsApp aggressively
+  throttles and de-links **new** numbers that behave like bots. A cold number
+  will typically link, deliver one or two messages, then hit `device_removed`
+  and have further sends stick at `PENDING`. Warm the number for **2–3 weeks**
+  with real human usage before botting, then ramp gradually and stay under
+  ~**8 msg/min**, ~**200/hour**, ~**1500/day**. An established number with real
+  chat history is far more stable than a freshly-registered one.
