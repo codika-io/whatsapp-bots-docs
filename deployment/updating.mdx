@@ -1,0 +1,63 @@
+---
+title: "Updates"
+description: "The bridge is a published image you pull — you update deliberately, nothing auto-updates."
+---
+
+The bridge runs as a **published image**, not source built on the VM — the same
+way you self-host n8n. Updating is a `pull`, rollback is a tag change, and
+**nothing updates on its own**: you update when you decide to.
+
+## Where the image comes from
+
+1. A push to the connector repo's `main` (or a `vX.Y.Z` tag) triggers
+   **GitHub Actions**, which builds the bridge and publishes it to **GHCR**
+   (`ghcr.io/codika-whatsapp-bots/connector-bridge`) — tags `latest`, `sha-…`,
+   and `vX.Y.Z` on releases, for amd64 + arm64.
+2. A VM only gets that new image when **you** pull it (next step). Publishing a
+   new image does **not** touch any running VM.
+
+## Updating a VM
+
+On the VM:
+
+```bash
+./update.sh
+```
+
+That runs `docker compose pull` + `docker compose up -d` — pulls the image your
+`BRIDGE_TAG` points at and recreates the bridge. It prints the version before and
+after. (Equivalent to running those two Docker commands yourself.)
+
+## Which version a VM runs
+
+`BRIDGE_TAG` in the VM's `.env`:
+
+- `BRIDGE_TAG=latest` (default) — `./update.sh` pulls the newest build.
+- `BRIDGE_TAG=v1.4.0` — pin a release; `./update.sh` stays on it until you change
+  the tag. Recommended for production, so you promote deliberately.
+
+Check what's running: `./status.sh` shows the bridge version.
+
+## Rollback
+
+Point `BRIDGE_TAG` at an older tag and update:
+
+```bash
+sed -i 's/^BRIDGE_TAG=.*/BRIDGE_TAG=v1.3.0/' .env
+./update.sh
+```
+
+## Publishing (one-time, for maintainers)
+
+- The GitHub Action needs no extra secrets — it uses the built-in `GITHUB_TOKEN`.
+- Make the GHCR package **public** once (Packages → connector-bridge →
+  visibility) so any VM can pull without credentials. Keep it private only if you
+  want to restrict it — then `docker login ghcr.io` on each VM.
+
+## Local development
+
+Build the bridge from source instead of pulling:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+```

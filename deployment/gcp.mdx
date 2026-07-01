@@ -1,0 +1,189 @@
+---
+title: "Deploy on Google Cloud"
+description: "Stand up a self-hosted WhatsApp connector on a GCP VM — mostly agent-automatable, with two human steps (DNS + QR scan)."
+---
+
+## What you'll end up with
+
+A single GCP VM running the connector stack (Evolution/Baileys + the **bridge** +
+Postgres + Redis + nginx). Incoming WhatsApp messages are normalized and POSTed
+to your backend as signed **MBP/1** webhooks; your backend sends replies through
+the bridge's bearer-auth `/v1/messages` API over HTTPS. See
+[the contract](/contract) for the backend side.
+
+<Info>
+**How much can an agent automate?** Everything except **two** steps: adding the
+**DNS records** (needs your registrar) and **scanning the QR** (needs your
+phone). An agent with `gcloud` + SSH can do steps 1–4 and 6–9; you do step 5
+(DNS) and the QR scan in step 7.
+</Info>
+
+## Prerequisites
+
+- `gcloud` authenticated (`gcloud auth login`) with access to the GCP project.
+- A domain you control (this guide uses **`sofia.care`** as the example).
+- Your backend's inbound URL (this guide uses **`https://app.sofia.care/api/messaging/whatsapp/inbound`**).
+- A **dedicated** WhatsApp number on a phone you can scan a QR with — never a
+  personal number.
+
+## Set your variables
+
+Every command below reads these. Edit and paste once.
+
+```bash
+export GCP_PROJECT="codika-evolution-connectors"
+export GCP_REGION="europe-west1"
+export GCP_ZONE="europe-west1-b"
+export VM_NAME="connector-sofia"
+export CONNECTOR_DOMAIN="wa.sofia.care"                                   # the connector subdomain
+export BACKEND_INBOUND_URL="https://app.sofia.care/api/messaging/whatsapp/inbound"
+```
+
+<Steps>
+
+<Step title="Select the project + reserve a static IP">
+A static IP keeps the hostname + TLS cert stable across reboots.
+
+```bash
+gcloud config set project "$GCP_PROJECT"
+gcloud services enable compute.googleapis.com
+
+gcloud compute addresses create "${VM_NAME}-ip" --region "$GCP_REGION"
+export STATIC_IP=$(gcloud compute addresses describe "${VM_NAME}-ip" \
+  --region "$GCP_REGION" --format='value(address)')
+echo "Static IP: $STATIC_IP"
+```
+</Step>
+
+<Step title="Open the firewall (VPC ingress)">
+GCP blocks ingress by default. Allow SSH, HTTP (ACME + redirect), HTTPS (the
+send API), and the temporary QR port — scoped to the `whatsapp-connector` tag.
+
+```bash
+gcloud compute firewall-rules create allow-connector-ports \
+  --direction=INGRESS --action=ALLOW \
+  --rules=tcp:22,tcp:80,tcp:443,tcp:3000 \
+  --target-tags=whatsapp-connector \
+  --description="WhatsApp connector: SSH, ACME, TLS send API, temporary QR" \
+  2>/dev/null || echo "rule already exists"
+```
+
+<Note>Evolution's own API (`8080`) is deliberately **not** here — it's bound to
+loopback on the VM and never internet-reachable.</Note>
+</Step>
+
+<Step title="Create the VM">
+An `e2-small` on Ubuntu 24.04 (~$8/month), tagged for the firewall rule and
+pinned to the static IP.
+
+```bash
+gcloud compute instances create "$VM_NAME" \
+  --zone="$GCP_ZONE" \
+  --machine-type=e2-small \
+  --image-family=ubuntu-2404-lts --image-project=ubuntu-os-cloud \
+  --tags=whatsapp-connector \
+  --address="$STATIC_IP" \
+  --boot-disk-size=20GB
+```
+</Step>
+
+<Step title="🔴 Add the DNS records (you)">
+This is the first of the two human steps. Add these at your registrar / DNS
+provider and wait for propagation (usually a few minutes):
+
+| Type | Name | Value |
+|------|------|-------|
+| `A` | `wa` (→ `wa.sofia.care`) | `$STATIC_IP` (the value printed in step 1) |
+| `CNAME` | `app` (→ `app.sofia.care`) | your Vercel target (e.g. `cname.vercel-dns.com`) |
+
+The `A` record is required before enabling TLS (step 6). The `CNAME` is your
+dashboard's custom domain (set it in the Vercel project → Domains).
+
+Verify the connector record resolves:
+
+```bash
+dig +short "$CONNECTOR_DOMAIN"    # should print $STATIC_IP
+```
+</Step>
+
+<Step title="Install the connector">
+Run the one-line installer on the VM, pointed at your backend. It installs
+Docker, builds the bridge, starts everything, creates the WhatsApp instance, and
+prints the QR URL. `install.sh` also prints the two secrets your backend needs.
+
+```bash
+gcloud compute ssh "$VM_NAME" --zone="$GCP_ZONE" --command="\
+  curl -fsSL https://raw.githubusercontent.com/codika-whatsapp-bots/connector/main/install.sh \
+  | sudo bash -s -- --backend-url '$BACKEND_INBOUND_URL'"
+```
+
+Capture the two shared secrets programmatically (an agent can read them straight
+from the VM's `.env`):
+
+```bash
+gcloud compute ssh "$VM_NAME" --zone="$GCP_ZONE" --command="\
+  sudo grep -E '^(WEBHOOK_SIGNING_SECRET|SEND_API_TOKEN)=' /opt/whatsapp-connector/.env"
+```
+</Step>
+
+<Step title="Enable HTTPS on the connector">
+Provision a Let's Encrypt cert for the connector subdomain (needs the `A` record
+from step 5 to resolve). The send API is then served at
+`https://$CONNECTOR_DOMAIN/v1/messages`.
+
+```bash
+gcloud compute ssh "$VM_NAME" --zone="$GCP_ZONE" --command="\
+  cd /opt/whatsapp-connector && sudo ./enable-ssl.sh $CONNECTOR_DOMAIN"
+```
+</Step>
+
+<Step title="🔴 Scan the QR (you) + configure your backend">
+Open the management page and scan the QR with the bot's WhatsApp
+(**WhatsApp → Settings → Linked Devices → Link a Device**):
+
+```
+https://wa.sofia.care/#key=<EVOLUTION_API_KEY>
+```
+
+(the key is printed by the installer; or read it with
+`sudo grep '^EVOLUTION_API_KEY=' /opt/whatsapp-connector/.env`).
+
+Then set these on your backend (for SofiaCare, Vercel env → redeploy):
+
+| Backend env var | Value |
+|-----------------|-------|
+| `MESSAGING_BRIDGE_SEND_URL` | `https://wa.sofia.care/v1/messages` |
+| `MESSAGING_BRIDGE_SEND_TOKEN` | `SEND_API_TOKEN` from step 5 |
+| `MESSAGING_BRIDGE_SIGNING_SECRET` | `WEBHOOK_SIGNING_SECRET` from step 5 |
+| `CRON_SECRET` | any random string (also used by the check-in cron) |
+</Step>
+
+<Step title="Verify the round-trip">
+```bash
+gcloud compute ssh "$VM_NAME" --zone="$GCP_ZONE" --command="\
+  cd /opt/whatsapp-connector && ./status.sh"
+```
+
+All services should be running, WhatsApp `connected`, and the bridge `healthy`.
+Then message the bot from a number that maps to a patient in your backend and
+confirm a reply. **Tip:** tail the bridge on the first real message to confirm
+the Evolution payload shape — `docker compose logs -f bridge`.
+</Step>
+
+</Steps>
+
+## Teardown
+
+```bash
+gcloud compute instances delete "$VM_NAME" --zone="$GCP_ZONE" --quiet
+gcloud compute addresses delete "${VM_NAME}-ip" --region "$GCP_REGION" --quiet
+```
+
+## Notes
+
+- **Security:** the backend never holds Evolution's master key — only the send
+  token + HMAC signing secret. Evolution's `8080` is loopback-only. TLS covers
+  both backend↔connector hops.
+- **Static IP is required** so the hostname + cert stay stable.
+- **Baileys is unofficial** (Meta ToS). Use a dedicated number and keep it online
+  at least every ~14 days.

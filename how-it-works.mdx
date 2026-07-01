@@ -1,0 +1,90 @@
+---
+title: "How it works"
+description: "The message flow in both directions, the components, and the security model."
+---
+
+The connector exposes exactly two interactions. Throughout the docs, **inbound**
+means a message arriving at your backend, **outbound** means your backend sending
+one.
+
+## Inbound (message → your backend)
+
+1. Someone messages the linked WhatsApp number.
+2. Evolution (the WhatsApp-facing component) receives it over the session.
+3. The bridge normalizes it — sender, text, id — and `POST`s it to your
+   configured inbound URL as a signed [MBP/1](/contract) request.
+4. Your backend verifies the signature, processes the message, and returns `200`.
+
+## Outbound (your backend → message)
+
+1. Your backend `POST`s to the connector's send API (`/v1/messages`) with a
+   bearer token: `{ to, text }`.
+2. The bridge sends it via Evolution over the WhatsApp session.
+3. It returns the sent message id.
+
+A reply and a proactively-initiated message are the same outbound call — your
+backend decides when to send.
+
+## Components
+
+All run together via Docker Compose on the VM:
+
+| Component | Role |
+|-----------|------|
+| **Evolution** (Baileys) | Holds the WhatsApp session (the QR link). Bound to loopback — never exposed to the internet. |
+| **Bridge** | Translates Evolution events ⇄ the two MBP/1 calls. Owns retries, chunking, and idempotency. Holds Evolution's master key so your backend never does. |
+| **nginx** | Serves the QR page and terminates TLS for the send API. |
+| **Postgres + Redis** | Evolution's message store + the bridge's send-idempotency cache. Internal only. |
+
+The bridge is the point of the design: it keeps WhatsApp's specifics — and its
+powerful credentials — off your backend.
+
+## What you implement
+
+Two things, both defined on the [Backend contract](/contract) page:
+
+1. An **inbound endpoint** that verifies the signature and returns a status code.
+2. **Send calls** to `/v1/messages` with the bearer token.
+
+Everything else — the WhatsApp session, retries, message splitting — is the
+connector's job.
+
+## Configuration
+
+Setup takes **one input**: your backend's inbound URL. It generates the rest and
+prints two secrets (a signing secret and a send token) to put in your backend's
+env. Defaults: one-to-one DMs only, text only. Groups are off unless
+`ALLOW_GROUPS=true`; media is ignored in v1.
+
+## Security model
+
+- **Least privilege.** Evolution's master key (read every chat, create/delete
+  instances) never leaves the VM — only the bridge holds it. Your backend gets a
+  send-only token. A full backend compromise can at most send texts from this one
+  number.
+- **Minimal surface.** Evolution is bound to `127.0.0.1`; only nginx (QR page +
+  TLS send API) is public. Postgres/Redis are internal.
+- **TLS on both hops** between backend and connector.
+- **Signed, replay-protected inbound.** Requests carry an HMAC signature + a
+  timestamp; your backend rejects bad signatures and anything older than 5
+  minutes, and dedupes on the message id.
+
+<Note>
+Baileys is unofficial, so a ban is always possible; the design contains that risk
+to one number and one VM. For sensitive data, use a domain you own for the
+connector and settle data-handling terms before onboarding real users.
+</Note>
+
+## Adding a channel
+
+MBP/1 is channel-neutral: the inbound payload carries a `channel` field and the
+send call is identical across channels. The piece that makes a new channel cheap
+lives on **your backend** — a router that maps `channel → connector` over one
+shared conversation pipeline (in the SofiaCare backend: `src/lib/server/messaging/`).
+
+| Goal | Backend change | Connector change |
+|------|----------------|------------------|
+| Replace this connector with another MBP/1 one | none — repoint URL + secret | build/run the new connector |
+| Add a new channel (e.g. Telegram) | small — a router entry: `channel` value, its secrets, a route, and channel-specific identity resolution (Telegram uses usernames, not phone numbers) | build a Telegram connector speaking MBP/1 |
+
+Your conversation logic never changes — it only sees a `channel` label.
