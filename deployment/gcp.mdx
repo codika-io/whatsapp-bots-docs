@@ -14,7 +14,7 @@ the bridge's bearer-auth `/v1/messages` API over HTTPS. See
 <Info>
 **How much can an agent automate?** Everything except **two** steps: adding the
 **DNS records** (needs your registrar) and **scanning the QR** (needs your
-phone). An agent with `gcloud` + SSH can do steps 1–4 and 6–9; you do step 5
+phone). An agent with `gcloud` + SSH can do steps 1–3, 5, 6 and 8; you do step 4
 (DNS) and the QR scan in step 7.
 </Info>
 
@@ -37,7 +37,7 @@ export GCP_ZONE="europe-west1-b"
 export VM_NAME="connector-sofia"
 export CONNECTOR_DOMAIN="wa.sofia.care"                                   # the connector subdomain
 export BACKEND_INBOUND_URL="https://app.sofia.care/api/messaging/whatsapp/inbound"
-export LETSENCRYPT_EMAIL="you@example.com"                                # for the TLS cert (expiry notices)
+export LETSENCRYPT_EMAIL="ops@yourdomain.com"                             # ← replace: a real inbox for TLS-cert expiry notices
 ```
 
 <Steps>
@@ -140,7 +140,7 @@ gcloud compute ssh "$VM_NAME" --zone="$GCP_ZONE" --command="\
 
 <Step title="Enable HTTPS on the connector">
 Provision a Let's Encrypt cert for the connector subdomain (needs the `A` record
-from step 5 to resolve). The send API is then served at
+from step 4 to resolve). The send API is then served at
 `https://$CONNECTOR_DOMAIN/v1/messages`.
 
 ```bash
@@ -211,5 +211,10 @@ gcloud compute addresses delete "${VM_NAME}-ip" --region "$GCP_REGION" --quiet
 - **Static IP is required** so the hostname + cert stay stable.
 - **TLS auto-renews** via the connector's certbot service (Let's Encrypt over
   standalone on **port 80**), so keep port 80 open in the firewall.
+- **The send API is HTTPS-only.** Plain `http://$CONNECTOR_DOMAIN` does **not**
+  redirect to HTTPS — port 80 is held by the certbot renewal service (for ACME),
+  not by nginx. This is a machine-to-machine API with no human landing page, so
+  always use `https://…`. If a `curl` to the bare `http://` URL hangs or 404s,
+  that's expected — switch to `https://`.
 - **Baileys is unofficial** (Meta ToS). Use a dedicated number and keep it online
   at least every ~14 days.
