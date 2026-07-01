@@ -37,6 +37,7 @@ export GCP_ZONE="europe-west1-b"
 export VM_NAME="connector-sofia"
 export CONNECTOR_DOMAIN="wa.sofia.care"                                   # the connector subdomain
 export BACKEND_INBOUND_URL="https://app.sofia.care/api/messaging/whatsapp/inbound"
+export LETSENCRYPT_EMAIL="you@example.com"                                # for the TLS cert (expiry notices)
 ```
 
 <Steps>
@@ -58,18 +59,27 @@ echo "Static IP: $STATIC_IP"
 <Step title="Open the firewall (VPC ingress)">
 GCP blocks ingress by default. Allow SSH, HTTP (ACME + redirect), HTTPS (the
 send API), and the temporary QR port — scoped to the `whatsapp-connector` tag.
+The rule is **shared** by every VM with that tag, so create it if absent, else
+update the ports **in place** (never delete/recreate — that would drop access
+for any other connector VM sharing the tag):
 
 ```bash
-gcloud compute firewall-rules create allow-connector-ports \
-  --direction=INGRESS --action=ALLOW \
-  --rules=tcp:22,tcp:80,tcp:443,tcp:3000 \
-  --target-tags=whatsapp-connector \
-  --description="WhatsApp connector: SSH, ACME, TLS send API, temporary QR" \
-  2>/dev/null || echo "rule already exists"
+if gcloud compute firewall-rules describe allow-connector-ports >/dev/null 2>&1; then
+  gcloud compute firewall-rules update allow-connector-ports \
+    --rules=tcp:22,tcp:80,tcp:443,tcp:3000
+else
+  gcloud compute firewall-rules create allow-connector-ports \
+    --direction=INGRESS --action=ALLOW \
+    --rules=tcp:22,tcp:80,tcp:443,tcp:3000 \
+    --target-tags=whatsapp-connector \
+    --description="WhatsApp connector: SSH, ACME, TLS send API, temporary QR"
+fi
 ```
 
 <Note>Evolution's own API (`8080`) is deliberately **not** here — it's bound to
-loopback on the VM and never internet-reachable.</Note>
+loopback on the VM and never internet-reachable. If a shared rule already exists
+with a stale port set (e.g. an old `8080`), the `update` above overwrites it with
+the correct ports without disturbing other tagged VMs.</Note>
 </Step>
 
 <Step title="Create the VM">
@@ -108,21 +118,23 @@ dig +short "$CONNECTOR_DOMAIN"    # should print $STATIC_IP
 
 <Step title="Install the connector">
 Run the one-line installer on the VM, pointed at your backend. It installs
-Docker, builds the bridge, starts everything, creates the WhatsApp instance, and
-prints the QR URL. `install.sh` also prints the two secrets your backend needs.
+Docker, pulls the bridge image, starts everything, creates the WhatsApp instance,
+and prints the two secrets your backend needs. We pass `--skip-qr` so the
+installer doesn't block waiting for a scan — you'll pair over HTTPS in step 7,
+once TLS is on.
 
 ```bash
 gcloud compute ssh "$VM_NAME" --zone="$GCP_ZONE" --command="\
   curl -fsSL https://raw.githubusercontent.com/codika-whatsapp-bots/connector/main/install.sh \
-  | sudo bash -s -- --backend-url '$BACKEND_INBOUND_URL'"
+  | sudo bash -s -- --backend-url '$BACKEND_INBOUND_URL' --skip-qr"
 ```
 
-Capture the two shared secrets programmatically (an agent can read them straight
-from the VM's `.env`):
+Capture the two shared secrets + the Evolution key (for the QR step) straight
+from the VM's `.env`:
 
 ```bash
 gcloud compute ssh "$VM_NAME" --zone="$GCP_ZONE" --command="\
-  sudo grep -E '^(WEBHOOK_SIGNING_SECRET|SEND_API_TOKEN)=' /opt/whatsapp-connector/.env"
+  sudo grep -E '^(WEBHOOK_SIGNING_SECRET|SEND_API_TOKEN|EVOLUTION_API_KEY)=' /opt/whatsapp-connector/.env"
 ```
 </Step>
 
@@ -133,8 +145,11 @@ from step 5 to resolve). The send API is then served at
 
 ```bash
 gcloud compute ssh "$VM_NAME" --zone="$GCP_ZONE" --command="\
-  cd /opt/whatsapp-connector && sudo ./enable-ssl.sh $CONNECTOR_DOMAIN"
+  cd /opt/whatsapp-connector && sudo ./enable-ssl.sh --domain '$CONNECTOR_DOMAIN' --email '$LETSENCRYPT_EMAIL'"
 ```
+
+<Note>Pass `--domain` **and** `--email` explicitly — `enable-ssl.sh` ignores a
+bare positional domain and, run over SSH, has no stdin to prompt on.</Note>
 </Step>
 
 <Step title="🔴 Scan the QR (you) + configure your backend">
@@ -165,6 +180,15 @@ gcloud compute ssh "$VM_NAME" --zone="$GCP_ZONE" --command="\
 ```
 
 All services should be running, WhatsApp `connected`, and the bridge `healthy`.
+
+Quick liveness probe of the send API from anywhere — the route is **POST-only**,
+so use `-X POST` (a GET/HEAD returns `404`). Without a valid bearer it should
+return **401**, which confirms the route is up and TLS terminates:
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' -X POST "https://$CONNECTOR_DOMAIN/v1/messages"   # → 401
+```
+
 Then message the bot from a number that maps to a patient in your backend and
 confirm a reply. **Tip:** tail the bridge on the first real message to confirm
 the Evolution payload shape — `docker compose logs -f bridge`.
@@ -185,5 +209,7 @@ gcloud compute addresses delete "${VM_NAME}-ip" --region "$GCP_REGION" --quiet
   token + HMAC signing secret. Evolution's `8080` is loopback-only. TLS covers
   both backend↔connector hops.
 - **Static IP is required** so the hostname + cert stay stable.
+- **TLS auto-renews** via the connector's certbot service (Let's Encrypt over
+  standalone on **port 80**), so keep port 80 open in the firewall.
 - **Baileys is unofficial** (Meta ToS). Use a dedicated number and keep it online
   at least every ~14 days.
